@@ -36,44 +36,89 @@ def save_processed_locally(data: dict, source_type: str, filename: str) -> str:
     return dest
 
 
-def process_file(file_path: str, filename: str, source_type: str):
-    """Parse → chunk → save locally → embed → index in Qdrant."""
+def get_indexed_sources() -> set[str]:
+    """Retrieve the set of source filenames already indexed in Qdrant."""
+    if not qdrant_client.collection_exists(settings.QDRANT_COLLECTION):
+        return set()
+
+    indexed_sources = set()
+    offset = None
+    try:
+        while True:
+            records, next_offset = qdrant_client.scroll(
+                collection_name=settings.QDRANT_COLLECTION,
+                scroll_filter=None,
+                limit=250,
+                with_payload=["source"],
+                with_vectors=False,
+                offset=offset,
+            )
+            for record in records:
+                if record.payload and "source" in record.payload:
+                    indexed_sources.add(record.payload["source"])
+            if next_offset is None or not records:
+                break
+            offset = next_offset
+    except Exception as e:
+        logfire.warning(f"Could not retrieve indexed sources from Qdrant: {e}")
+    return indexed_sources
+
+
+def process_file(file_path: str, filename: str, source_type: str, indexed_sources: set[str] = None):
+    """Parse → chunk → save locally → embed → index in Qdrant, with resume support."""
+    if indexed_sources is not None and filename in indexed_sources:
+        logfire.info(f"Skipping already indexed file: {filename}")
+        return
+
     with logfire.span("Processing File", file=filename, source=source_type):
         try:
-            # 1. Extract text based on file extension
-            ext = filename.lower().rsplit(".", 1)[-1]
-            if ext == "pdf":
-                full_text = parse_pdf(file_path)
-            elif ext in ("html", "htm"):
-                full_text = parse_html(file_path)
-            elif ext == "txt":
-                full_text = parse_text(file_path)
-            elif ext in ("docx", "pptx"):
-                from app.ingestion.loaders.office import parse_office
-                full_text = parse_office(file_path)
-            else:
-                logfire.warning(f"Skipping unsupported file type: {filename}")
-                return
+            chunks = None
+            json_dest = os.path.join(PROCESSED_DATA_DIR, source_type, f"{filename}.json")
 
-            if not full_text or not full_text.strip():
-                logfire.warning(f"No text extracted from {filename} — skipping.")
-                return
+            # 1. Check if pre-parsed JSON metadata already exists locally
+            if os.path.exists(json_dest):
+                try:
+                    with open(json_dest, "r", encoding="utf-8") as f:
+                        saved_data = json.load(f)
+                        chunks = saved_data.get("chunks")
+                        if chunks:
+                            logfire.info(f"Reusing {len(chunks)} pre-parsed chunks for {filename} from local JSON.")
+                except Exception as e:
+                    logfire.warning(f"Could not read existing JSON for {filename}: {e}. Re-parsing.")
 
-            # 2. Chunk text
-            chunks = chunk_text(full_text)
+            # 2. Extract text and chunk if not already pre-parsed
             if not chunks:
-                return
+                ext = filename.lower().rsplit(".", 1)[-1]
+                if ext == "pdf":
+                    full_text = parse_pdf(file_path)
+                elif ext in ("html", "htm"):
+                    full_text = parse_html(file_path)
+                elif ext == "txt":
+                    full_text = parse_text(file_path)
+                elif ext in ("docx", "pptx"):
+                    from app.ingestion.loaders.office import parse_office
+                    full_text = parse_office(file_path)
+                else:
+                    logfire.warning(f"Skipping unsupported file type: {filename}")
+                    return
 
-            # 3. Save processed metadata locally
-            processed_data = {
-                "filename": filename,
-                "source_type": source_type,
-                "chunks": chunks,
-            }
-            local_path = save_processed_locally(processed_data, source_type, filename)
-            logfire.info(f"Saved processed data → {local_path}")
+                if not full_text or not full_text.strip():
+                    logfire.warning(f"No text extracted from {filename} — skipping.")
+                    return
 
-            # 4. Embed and index in Qdrant
+                chunks = chunk_text(full_text)
+                if not chunks:
+                    return
+
+                processed_data = {
+                    "filename": filename,
+                    "source_type": source_type,
+                    "chunks": chunks,
+                }
+                local_path = save_processed_locally(processed_data, source_type, filename)
+                logfire.info(f"Saved processed data → {local_path}")
+
+            # 3. Vectorize & Index in Qdrant
             with logfire.span("Vectorizing & Indexing"):
                 embeddings = embed_texts(chunks)
                 points = [
@@ -93,27 +138,35 @@ def process_file(file_path: str, filename: str, source_type: str):
                     collection_name=settings.QDRANT_COLLECTION,
                     points=points,
                 )
-                logfire.info(f"Indexed {len(points)} points to Qdrant from {filename}.")
+                logfire.info(f"Successfully indexed {len(points)} points to Qdrant from {filename}.")
+                if indexed_sources is not None:
+                    indexed_sources.add(filename)
 
         except Exception as e:
             logfire.error(f"Failed to process {filename}: {e}")
 
 
-def process_directory(dir_path: str, source_type: str):
+def process_directory(dir_path: str, source_type: str, indexed_sources: set[str] = None):
     """Process every file in a directory."""
     with logfire.span("Scanning Directory", path=dir_path, source=source_type):
         files = [f for f in os.listdir(dir_path) if os.path.isfile(os.path.join(dir_path, f))]
         logfire.info(f"Found {len(files)} files in {dir_path}.")
         for filename in files:
-            process_file(os.path.join(dir_path, filename), filename, source_type)
+            process_file(os.path.join(dir_path, filename), filename, source_type, indexed_sources=indexed_sources)
 
 
-def run_universal_ingestion(base_dir: str, explicit_source_type: str = None, wipe: bool = False):
+def run_universal_ingestion(
+    base_dir: str,
+    explicit_source_type: str = None,
+    wipe: bool = False,
+    resume: bool = True,
+):
     """
     Scan base_dir, map sub-folders to source types, and ingest all documents.
-    Pass --wipe to drop and recreate the Qdrant collection before ingestion.
+    Pass wipe=True to drop and recreate the Qdrant collection before ingestion.
+    Pass resume=True (default) to skip already indexed files and retry failed ones.
     """
-    with logfire.span("Universal Ingestion Started", base_directory=base_dir):
+    with logfire.span("Universal Ingestion Started", base_directory=base_dir, resume_mode=resume):
 
         # Wipe collection if requested
         if wipe:
@@ -137,6 +190,12 @@ def run_universal_ingestion(base_dir: str, explicit_source_type: str = None, wip
                 f"({dim}-dim, Cosine)."
             )
 
+        # Retrieve existing indexed sources if resume mode is active
+        indexed_sources = None
+        if resume and not wipe:
+            indexed_sources = get_indexed_sources()
+            logfire.info(f"Resume Mode: {len(indexed_sources)} files already indexed in Qdrant.")
+
         # Route to sub-folders or treat the whole dir as one source
         subdirs = [
             d for d in os.listdir(base_dir)
@@ -154,7 +213,7 @@ def run_universal_ingestion(base_dir: str, explicit_source_type: str = None, wip
                     else "general"
                 )
             logfire.info(f"No sub-folders found — processing '{base_dir}' as '{source_type}'.")
-            process_directory(base_dir, source_type)
+            process_directory(base_dir, source_type, indexed_sources=indexed_sources)
         else:
             for subdir in subdirs:
                 source_type = (
@@ -162,15 +221,17 @@ def run_universal_ingestion(base_dir: str, explicit_source_type: str = None, wip
                     else "noisy" if "noisy" in subdir.lower()
                     else subdir
                 )
-                process_directory(os.path.join(base_dir, subdir), source_type)
+                process_directory(os.path.join(base_dir, subdir), source_type, indexed_sources=indexed_sources)
 
 
 if __name__ == "__main__":
     # Usage:
+    #   python -m app.ingestion.processor DATA --resume
     #   python -m app.ingestion.processor DATA --wipe
     #   python -m app.ingestion.processor DATA/true_data true
     wipe_requested = "--wipe" in sys.argv
-    clean_args = [a for a in sys.argv if a != "--wipe"]
+    resume_requested = "--resume" in sys.argv or (not wipe_requested)
+    clean_args = [a for a in sys.argv if a not in ("--wipe", "--resume")]
 
     target_dir = clean_args[1] if len(clean_args) > 1 else "DATA"
     explicit_type = clean_args[2] if len(clean_args) > 2 else None
@@ -179,5 +240,10 @@ if __name__ == "__main__":
         print(f"Error: path '{target_dir}' does not exist.")
         sys.exit(1)
 
-    run_universal_ingestion(target_dir, explicit_source_type=explicit_type, wipe=wipe_requested)
+    run_universal_ingestion(
+        target_dir,
+        explicit_source_type=explicit_type,
+        wipe=wipe_requested,
+        resume=resume_requested,
+    )
     logfire.info("Ingestion job completed.")

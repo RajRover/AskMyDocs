@@ -3,7 +3,7 @@ import logfire
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from app.config import settings
 
-BATCH_SIZE = 50
+BATCH_SIZE = 16
 _GEMINI_DIM = 3072
 _FALLBACK_DIM = 768  # all-mpnet-base-v2
 
@@ -61,24 +61,24 @@ def get_embedding_dim() -> int:
 
 def _embed_batch(batch: list[str]) -> list[list[float]]:
     if _model_type == "gemini":
-        # Exponential backoff: 1 s → 2 s → 4 s → 8 s (4 attempts total)
-        for attempt in range(4):
+        # Exponential backoff: 5 s → 10 s → 20 s → 40 s (5 attempts total)
+        for attempt in range(5):
             try:
                 return _active_model.embed_documents(batch)
             except Exception as e:
                 err = str(e).lower()
                 is_rate_limit = any(x in err for x in ("429", "rate", "quota", "resource_exhausted"))
-                if is_rate_limit and attempt < 3:
-                    wait = 2 ** attempt
+                if is_rate_limit and attempt < 4:
+                    wait = 5 * (2 ** attempt)
                     logfire.warning(
                         f"Gemini rate limit hit — retrying in {wait}s "
-                        f"(attempt {attempt + 1}/4)."
+                        f"(attempt {attempt + 1}/5)."
                     )
                     time.sleep(wait)
                 else:
                     logfire.error(f"Gemini embedding failed: {e}")
                     raise
-        raise RuntimeError("Gemini rate limit persisted after 4 attempts.")
+        raise RuntimeError("Gemini rate limit persisted after 5 attempts.")
     else:
         return _active_model.encode(batch, show_progress_bar=False).tolist()
 
@@ -88,7 +88,7 @@ def _embed_batch(batch: list[str]) -> list[list[float]]:
 def embed_query(query: str) -> list[float]:
     _init()
     if _model_type == "gemini":
-        return _active_model.embed_query(query)
+        return _embed_batch([query])[0]
     return _active_model.encode([query])[0].tolist()
 
 
@@ -96,6 +96,8 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
     _init()
     all_embeddings: list[list[float]] = []
     for i in range(0, len(texts), BATCH_SIZE):
+        if i > 0 and _model_type == "gemini":
+            time.sleep(0.5)  # Pace requests to prevent 429 rate limit spikes
         batch = texts[i : i + BATCH_SIZE]
         with logfire.span("Embed batch", model=_model_type, start=i, size=len(batch)):
             all_embeddings.extend(_embed_batch(batch))
